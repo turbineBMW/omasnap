@@ -1,6 +1,7 @@
 /** @fileoverview Handles screenshot selection, annotation, and editor drawing.
  */
 #include "editor.hpp"
+#include "shape-snap.hpp"
 #include "shortcut-guide.hpp"
 #include "chrome-theme.hpp"
 #include "card-stack.hpp"
@@ -41,6 +42,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPainterPathStroker>
+#include <QPointingDevice>
 #include <QProcess>
 #include <QPromise>
 #include <QRandomGenerator>
@@ -52,6 +54,8 @@
 #include <QTextDocument>
 #include <QThread>
 #include <QTimer>
+#include <QTabletEvent>
+#include <QTouchEvent>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -812,12 +816,82 @@ bool rememberCapture(RecentSnapWriter &writer, const QImage &source,
 }
 } // namespace
 
+namespace {
+
+/// Tablet proximity events go to the application, not to a widget.
+class TabletProximityFilter final : public QObject {
+public:
+  TabletProximityFilter(std::function<void(bool)> changed, QObject *parent)
+      : QObject(parent), changed_(std::move(changed)) {}
+
+protected:
+  bool eventFilter(QObject *watched, QEvent *event) override {
+    if (event->type() == QEvent::TabletEnterProximity)
+      changed_(true);
+    else if (event->type() == QEvent::TabletLeaveProximity)
+      changed_(false);
+    return QObject::eventFilter(watched, event);
+  }
+
+private:
+  std::function<void(bool)> changed_;
+};
+
+bool isTouchMouse(const QMouseEvent *event) {
+  const QPointingDevice *device = event->pointingDevice();
+  return device && device->type() == QInputDevice::DeviceType::TouchScreen;
+}
+
+/// A pen tip (or its eraser end) arriving as Qt's mouse synthesis.
+bool isPenMouse(const QMouseEvent *event) {
+  const QPointingDevice *device = event->pointingDevice();
+  if (!device)
+    return false;
+  return device->type() == QInputDevice::DeviceType::Stylus ||
+         device->type() == QInputDevice::DeviceType::Airbrush ||
+         device->pointerType() == QPointingDevice::PointerType::Pen ||
+         device->pointerType() == QPointingDevice::PointerType::Eraser;
+}
+
+/// The eraser end of a pen.
+bool isEraserMouse(const QMouseEvent *event) {
+  const QPointingDevice *device = event->pointingDevice();
+  return device &&
+         device->pointerType() == QPointingDevice::PointerType::Eraser;
+}
+
+/// How long the pen must rest, and how far it may drift while resting, for
+/// a stroke to straighten.
+constexpr int kShapeHoldMs = 500;
+constexpr qreal kShapeHoldRadius = 6.0;
+/// A contact this wide (logical px) is a palm, when the screen reports size.
+constexpr qreal kPalmDiameter = 80.0;
+
+} // namespace
+
 CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
                              QuickOutputMode quickOutput, OperationLog log,
                              QWidget *parent, bool windowedHandoff)
     : QWidget(parent), capture_(std::move(capture)),
       quickOutputMode_(quickOutput) {
   windowedHandoffOnEdit_ = windowedHandoff;
+  palmClock_.start();
+  // Touch arrives as touch so pen mode can keep fingers to navigation;
+  // outside pen mode it is declined and Qt turns it into mouse events.
+  setAttribute(Qt::WA_AcceptTouchEvents);
+  // Hovering pen events too, so the side button is seen before the tip lands.
+  setAttribute(Qt::WA_TabletTracking);
+  shapeHoldTimer_.setSingleShot(true);
+  shapeHoldTimer_.setInterval(kShapeHoldMs);
+  connect(&shapeHoldTimer_, &QTimer::timeout, this,
+          &CaptureEditor::snapHeldStroke);
+  qApp->installEventFilter(new TabletProximityFilter(
+      [this](bool inProximity) {
+        palmGuard_.penProximity(inProximity, palmClock_.elapsed());
+        if (inProximity && dragging_)
+          abortPointerInteraction();
+      },
+      this));
   startupTimingMark("CaptureEditor constructor entered");
   pristineSource_ = capture_.source;
   pristineLogicalSize_ = capture_.previewSize;
@@ -1149,6 +1223,356 @@ CaptureEditor::~CaptureEditor() {
   };
   removeWorking(snapshotPath_);
   removeWorking(workingLogPath());
+}
+
+bool CaptureEditor::event(QEvent *event) {
+  switch (event->type()) {
+  case QEvent::TouchBegin:
+  case QEvent::TouchUpdate:
+  case QEvent::TouchEnd:
+  case QEvent::TouchCancel:
+    return handleTouch(static_cast<QTouchEvent *>(event));
+  case QEvent::TabletPress:
+  case QEvent::TabletMove:
+  case QEvent::TabletRelease: {
+    // Left unaccepted, so Qt still delivers the pen as mouse events.
+    notePrecisePointer();
+    // The side button arrives as the middle (BTN_STYLUS) or right
+    // (BTN_STYLUS2) button; read it from the pen, hovering or not.
+    const auto *tablet = static_cast<QTabletEvent *>(event);
+    setPenBarrel(
+        (tablet->buttons() & (Qt::MiddleButton | Qt::RightButton)) != 0);
+    break;
+  }
+  case QEvent::MouseButtonPress:
+  case QEvent::MouseButtonDblClick:
+  case QEvent::MouseMove:
+  case QEvent::MouseButtonRelease: {
+    auto *mouse = static_cast<QMouseEvent *>(event);
+    // In pen mode the side button is a modifier (setPenBarrel), not the
+    // right-click or middle-drag Qt makes of it.
+    if (penMode_ && phase_ == Phase::Edit && isPenMouse(mouse) &&
+        event->type() != QEvent::MouseMove &&
+        mouse->button() != Qt::LeftButton) {
+      event->accept();
+      return true;
+    }
+    if (phase_ == Phase::Edit && !busy_ && isEraserMouse(mouse)) {
+      notePrecisePointer();
+      handleEraser(mouse);
+      event->accept();
+      return true;
+    }
+    if (!isTouchMouse(mouse)) {
+      notePrecisePointer();
+      break;
+    }
+    PalmGuard::Verdict verdict = PalmGuard::Verdict::Pass;
+    if (event->type() == QEvent::MouseButtonPress)
+      verdict = palmGuard_.touchPress(palmClock_.elapsed());
+    else if (event->type() == QEvent::MouseButtonRelease)
+      verdict = palmGuard_.touchRelease();
+    else
+      verdict = palmGuard_.touchMove();
+    if (verdict == PalmGuard::Verdict::Drop) {
+      event->accept();
+      return true;
+    }
+    break;
+  }
+  default:
+    break;
+  }
+  return QWidget::event(event);
+}
+
+void CaptureEditor::notePrecisePointer() {
+  if (palmGuard_.precisePointer(palmClock_.elapsed()))
+    abortPointerInteraction();
+  // The pen came down mid-gesture: the hand on the glass is a palm now.
+  if (touch_.active)
+    touch_.rejected = true;
+}
+
+bool CaptureEditor::touchOnChrome(const QPointF &position) const {
+  if (!editViewportRect().contains(position))
+    return true;
+  for (const ToolbarButton &button : toolbarButtons())
+    if (button.rect.contains(position))
+      return true;
+  return (colorPaletteOpen_ && colorPaletteRect().contains(position)) ||
+         (customColorPickerOpen_ && customColorPanelRect().contains(position)) ||
+         (shapeMenuOpen_ && shapeMenuRect().contains(position)) ||
+         (textSizeMenuOpen_ && textSizePanelRect().contains(position)) ||
+         scrollPillRect().contains(position);
+}
+
+bool CaptureEditor::handleTouch(QTouchEvent *event) {
+  const qint64 now = palmClock_.elapsed();
+  const auto palmSized = [event] {
+    for (const QEventPoint &point : event->points()) {
+      const QSizeF diameters = point.ellipseDiameters();
+      if (std::max(diameters.width(), diameters.height()) >= kPalmDiameter)
+        return true;
+    }
+    return false;
+  };
+  if (event->type() == QEvent::TouchBegin) {
+    touch_ = {};
+    // Outside pen mode, and on the chrome in it, a finger is a pointer:
+    // declined, Qt delivers it as mouse events (and the palm guard sees it).
+    if (!penMode_ || phase_ != Phase::Edit || busy_ ||
+        touchOnChrome(event->points().first().position())) {
+      event->ignore();
+      return true;
+    }
+    touch_.active = true;
+    touch_.startMs = now;
+  }
+  if (!touch_.active) {
+    event->ignore();
+    return true;
+  }
+  event->accept();
+  if (event->type() == QEvent::TouchCancel) {
+    touch_ = {};
+    return true;
+  }
+  if (palmGuard_.penNear(now) || palmSized())
+    touch_.rejected = true;
+
+  QVector<QPointF> down;
+  for (const QEventPoint &point : event->points())
+    if (point.state() != QEventPoint::State::Released)
+      down.push_back(point.position());
+  touch_.mostFingers =
+      std::max(touch_.mostFingers, static_cast<int>(down.size()));
+  if (!touch_.rejected && !down.isEmpty()) {
+    const QPointF centroid =
+        down.size() >= 2 ? (down.at(0) + down.at(1)) / 2.0 : down.first();
+    const qreal spread =
+        down.size() >= 2 ? QLineF(down.at(0), down.at(1)).length() : 0.0;
+    // A finger landing or lifting re-anchors rather than jumping the view.
+    if (event->type() != QEvent::TouchBegin && down.size() == touch_.fingers) {
+      const QPointF delta = centroid - touch_.centroid;
+      touch_.travel += QLineF(QPointF(), delta).length();
+      if (spread > 0.0 && touch_.spread > 0.0) {
+        touch_.travel += std::abs(spread - touch_.spread);
+        setViewZoom(viewZoom_ * spread / touch_.spread, centroid);
+      }
+      panView(delta);
+    }
+    touch_.fingers = static_cast<int>(down.size());
+    touch_.centroid = centroid;
+    touch_.spread = spread;
+  }
+  if (event->type() == QEvent::TouchEnd) {
+    // Two fingers tapped undo, three redo, as on a tablet.
+    const bool tap = !touch_.rejected && touch_.travel < 12.0 &&
+                     now - touch_.startMs < 300;
+    const int fingers = touch_.mostFingers;
+    touch_ = {};
+    if (tap && fingers == 2)
+      undoEdit();
+    else if (tap && fingers == 3)
+      redoEdit();
+  }
+  return true;
+}
+
+void CaptureEditor::setPenBarrel(bool held) {
+  if (held == penBarrelHeld_)
+    return;
+  penBarrelHeld_ = held;
+  if (!penMode_ || phase_ != Phase::Edit)
+    return;
+  if (held) {
+    barrelReleasedMidDrag_ = false;
+    if (barrelTool_ || tool_ == Tool::Select || dragging_)
+      return;
+    if (textEditing())
+      acceptText();
+    barrelTool_ = tool_;
+    tool_ = Tool::Select;
+    setStatus(QStringLiteral("Side button · drag a layer to move it · let go "
+                             "to draw"));
+    updatePointerCursor();
+    update();
+    return;
+  }
+  if (!barrelTool_)
+    return;
+  if (dragging_)
+    barrelReleasedMidDrag_ = true;
+  else
+    restoreBarrelTool();
+}
+
+void CaptureEditor::restoreBarrelTool() {
+  barrelReleasedMidDrag_ = false;
+  if (!barrelTool_)
+    return;
+  tool_ = *std::exchange(barrelTool_, std::nullopt);
+  setStatus(QStringLiteral("Pen · hold still to straighten · side button "
+                           "moves layers"));
+  updatePointerCursor();
+  update();
+}
+
+void CaptureEditor::handleEraser(QMouseEvent *event) {
+  const QPointF position = event->position();
+  switch (event->type()) {
+  case QEvent::MouseButtonPress:
+  case QEvent::MouseButtonDblClick:
+    if (event->button() != Qt::LeftButton || erasing_)
+      return;
+    if (textEditing())
+      acceptText();
+    erasing_ = true;
+    erasedIds_.clear();
+    eraserLast_ = position;
+    eraseAlong(position, position);
+    setStatus(QStringLiteral("Erasing"));
+    return;
+  case QEvent::MouseMove:
+    if (!erasing_)
+      return;
+    eraseAlong(eraserLast_, position);
+    eraserLast_ = position;
+    return;
+  case QEvent::MouseButtonRelease: {
+    if (event->button() != Qt::LeftButton || !erasing_)
+      return;
+    erasing_ = false;
+    QVector<int> indices;
+    for (int index = 0; index < annotations_.size(); ++index)
+      if (erasedIds_.contains(annotations_.at(index).id))
+        indices.push_back(index);
+    erasedIds_.clear();
+    if (!indices.isEmpty()) {
+      selectedAnnotation_ = -1;
+      selectedAnnotations_.clear();
+      commitDelete(indices);
+    }
+    setStatus(indices.isEmpty()
+                  ? QStringLiteral("Eraser · nothing under it")
+                  : QStringLiteral("Erased %1 · Ctrl+Z or two-finger tap "
+                                   "brings it back")
+                        .arg(indices.size()));
+    update();
+    return;
+  }
+  default:
+    return;
+  }
+}
+
+void CaptureEditor::eraseAlong(const QPointF &from, const QPointF &to) {
+  // Step along the motion so a fast flick cannot jump over a thin stroke.
+  const int steps = std::max(
+      1, static_cast<int>(std::ceil(QLineF(from, to).length() / 4.0)));
+  bool erased = false;
+  for (int step = 0; step <= steps; ++step) {
+    const QPointF point =
+        toUnclampedAnnotationPoint(from + (to - from) * step / steps);
+    for (const Annotation &annotation : std::as_const(annotations_)) {
+      if (annotation.id == 0 || erasedIds_.contains(annotation.id) ||
+          !annotationContains(annotation, point, true))
+        continue;
+      erasedIds_.push_back(annotation.id);
+      erased = true;
+    }
+  }
+  if (erased)
+    update();
+}
+
+void CaptureEditor::dropSnappedShape() {
+  shapeHoldTimer_.stop();
+  snappedShape_.reset();
+}
+
+void CaptureEditor::snapHeldStroke() {
+  if (!dragging_ || phase_ != Phase::Edit || tool_ != Tool::Freehand ||
+      interaction_ != Interaction::None || !strokeFromPen_ || snappedShape_)
+    return;
+  const std::optional<shape::Snapped> snapped =
+      shape::recognize(freehandPoints_);
+  if (!snapped)
+    return;
+  Annotation annotation;
+  annotation.color = annotationColor();
+  annotation.size = annotationSize_;
+  switch (snapped->kind) {
+  case shape::Snapped::Kind::Line:
+    annotation.kind = Annotation::Kind::Line;
+    break;
+  case shape::Snapped::Kind::Rectangle:
+    annotation.kind = Annotation::Kind::Rectangle;
+    break;
+  case shape::Snapped::Kind::Ellipse:
+    annotation.kind = Annotation::Kind::Ellipse;
+    break;
+  case shape::Snapped::Kind::Path:
+    annotation.kind = Annotation::Kind::Freehand;
+    annotation.rawPoints = snapped->points;
+    annotation.smoothingLevel = 0;
+    annotation.points = stroke::smoothFreehand(annotation.rawPoints, 0);
+    break;
+  }
+  if (annotation.kind == Annotation::Kind::Freehand) {
+    annotation.start = annotation.points.first();
+    annotation.end = annotation.points.last();
+  } else {
+    annotation.start = snapped->start;
+    annotation.end = snapped->end;
+  }
+  snappedShape_ = std::move(annotation);
+  snappedName_ = snapped->name;
+  snapPointerOrigin_ = toUnclampedAnnotationPoint(cursor_);
+  snapEndOrigin_ = snappedShape_->end;
+  setStatus(QStringLiteral("%1 · lift to keep · drag to stretch")
+                .arg(snappedName_));
+  update();
+}
+
+void CaptureEditor::abortPointerInteraction() {
+  if (!dragging_)
+    return;
+  if (phase_ == Phase::Select) {
+    dragging_ = false;
+    selection_ = {};
+    if (smartMode_)
+      hoveredWindow_ = windowAt(cursor_);
+    update();
+    return;
+  }
+  if (phase_ != Phase::Edit)
+    return;
+  // cancelEditInteraction() without returning to the Select tool: the pen
+  // that took over wants the tool that was armed.
+  if (cutDragActive_) {
+    cutDragActive_ = false;
+    refreshComposedCapture();
+  }
+  liveCut_ = {};
+  if (dragStartStateValid_) {
+    replayLog();
+    scheduleSnapshot();
+  }
+  dragStartStateValid_ = false;
+  dragChanged_ = false;
+  creationConstraintActive_ = false;
+  creationCenteredActive_ = false;
+  resizeConstraintActive_ = false;
+  marqueeSelecting_ = false;
+  dragging_ = false;
+  interaction_ = Interaction::None;
+  freehandPoints_.clear();
+  dropSnappedShape();
+  highlighterLock_.reset();
+  updatePointerCursor();
+  update();
 }
 
 bool CaptureEditor::eventFilter(QObject *watched, QEvent *event) {
@@ -1689,7 +2113,9 @@ bool CaptureEditor::toolGrabsLayer(int index) const {
   // together.
   if (tool_ == Tool::Marker)
     return annotations_.at(index).kind == Annotation::Kind::Marker;
-  return true;
+  // In pen mode a drawing tool only draws: a T's stem may start on its bar,
+  // a box can be written inside. The side button (Select) moves layers.
+  return !penMode_;
 }
 
 bool CaptureEditor::pointerGrabsLayer() const {
@@ -2886,6 +3312,7 @@ void CaptureEditor::applyEditState(const EditState &state) {
   editingAnnotation_ = -1;
   interaction_ = Interaction::None;
   freehandPoints_.clear();
+  dropSnappedShape();
   highlighterLock_.reset();
   if (textEditor_) {
     textEditor_->clear();
@@ -2908,6 +3335,7 @@ void CaptureEditor::cancelActiveDragForHistory() {
   dragStartStateValid_ = false;
   dragChanged_ = false;
   freehandPoints_.clear();
+  dropSnappedShape();
   highlighterLock_.reset();
   if (cutDragActive_) {
     cutDragActive_ = false;
@@ -3553,7 +3981,10 @@ void CaptureEditor::startCapture(CaptureMode mode, bool includeWindows) {
 
 void CaptureEditor::enterEdit(QString status) {
   phase_ = Phase::Edit;
-  tool_ = Tool::Select;
+  tool_ = penMode_ ? Tool::Freehand : Tool::Select;
+  if (penMode_)
+    status = QStringLiteral("Pen · hold still to straighten · side button "
+                            "moves layers · two fingers zoom");
   refreshCanvasRect();
   viewZoom_ = 1.0;
   viewOffset_ = {};
@@ -3581,6 +4012,12 @@ void CaptureEditor::enterEdit(QString status) {
 }
 
 void CaptureEditor::enterSelectedCapture(QString editStatus) {
+  // Selected with the pen: straight to marking it up, whatever the quick
+  // output (the editor's own Copy and Save still finish it).
+  if (penMode_) {
+    enterEdit(std::move(editStatus));
+    return;
+  }
   if (quickOutputMode_ != QuickOutputMode::None) {
     if (configuredCustomDefaultPending_) {
       pendingSelectedCapture_ = std::move(editStatus);
@@ -3665,6 +4102,7 @@ void CaptureEditor::cancelEditInteraction() {
   colorPaletteOpen_ = false;
   customColorPickerOpen_ = false;
   freehandPoints_.clear();
+  dropSnappedShape();
   highlighterLock_.reset();
   tool_ = Tool::Select;
   setStatus(QStringLiteral("Select/move · Esc to close"));
@@ -4947,7 +5385,8 @@ CaptureEditor::liveLayers(const QPointF &pointer) const {
   LiveLayers live;
   live.annotations.reserve(annotations_.size() + 1);
   for (int index = 0; index < annotations_.size(); ++index) {
-    if (index == editingAnnotation_)
+    if (index == editingAnnotation_ ||
+        erasedIds_.contains(annotations_.at(index).id))
       continue;
     if (annotationLayer(annotations_.at(index).kind) ==
         AnnotationLayer::Default)
@@ -4957,7 +5396,9 @@ CaptureEditor::liveLayers(const QPointF &pointer) const {
       tool_ != Tool::Select && tool_ != Tool::Redact &&
       tool_ != Tool::Cut) {
     Annotation preview;
-    if (tool_ == Tool::Freehand || tool_ == Tool::Highlighter) {
+    if (tool_ == Tool::Freehand && snappedShape_) {
+      preview = *snappedShape_;
+    } else if (tool_ == Tool::Freehand || tool_ == Tool::Highlighter) {
       preview.kind = tool_ == Tool::Highlighter ? Annotation::Kind::Highlighter
                                                 : Annotation::Kind::Freehand;
       preview.points = freehandPoints_;
@@ -5646,6 +6087,19 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
           QLineF(freehandPoints_.last(), point).length() >= 1.5)
         freehandPoints_.push_back(point);
     }
+    if (tool_ == Tool::Freehand && drawing && strokeFromPen_) {
+      if (snappedShape_) {
+        // Still down after straightening: the far end follows the pen.
+        if (snappedShape_->kind != Annotation::Kind::Freehand)
+          snappedShape_->end = snapEndOrigin_ +
+                               toUnclampedAnnotationPoint(cursor_) -
+                               snapPointerOrigin_;
+      } else if (QLineF(cursor_, shapeHoldAnchor_).length() >
+                 kShapeHoldRadius) {
+        shapeHoldAnchor_ = cursor_;
+        shapeHoldTimer_.start();
+      }
+    }
     bool overPaletteAnchor = false;
     bool overCustomAnchor = false;
     bool overShapeAnchor = false;
@@ -5791,6 +6245,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
     return;
   }
   if (phase_ == Phase::Select) {
+    penMode_ = isPenMouse(event);
     trackRecentsHover();
     if (recentsOpen_) {
       if (const int recent = recentAt(cursor_); recent >= 0)
@@ -6027,7 +6482,8 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
     // Eight handles (and a text wrap handle) of the layer already selected
     // win over grabbing anything, so a selected layer can still be resized
     // without switching to Select.
-    const Interaction handle = selectedHandleAt(point);
+    const Interaction handle =
+        penMode_ ? Interaction::None : selectedHandleAt(point);
     if (handle != Interaction::None) {
       grabbed = selectedAnnotation_;
       grabInteraction = handle;
@@ -6114,6 +6570,12 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
       activeRedactionSeed_ = freshRedactionSeed();
     if (tool_ == Tool::Freehand || tool_ == Tool::Highlighter) {
       freehandPoints_.clear();
+      dropSnappedShape();
+      strokeFromPen_ = tool_ == Tool::Freehand && isPenMouse(event);
+      if (strokeFromPen_) {
+        shapeHoldAnchor_ = event->position();
+        shapeHoldTimer_.start();
+      }
       freehandPoints_.reserve(256);
       highlighterLock_.reset();
       QPointF strokeStart = point;
@@ -6140,6 +6602,11 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
   }
   if (capturePending_ || event->button() != Qt::LeftButton || !dragging_)
     return;
+  // The side button was let go mid-drag: draw again once this drag ends.
+  const auto restoreBarrel = qScopeGuard([this] {
+    if (barrelReleasedMidDrag_ && !dragging_)
+      restoreBarrelTool();
+  });
   if (phase_ == Phase::Select) {
     selection_ = normalizedSelection(dragStart_, event->position());
     dragging_ = false;
@@ -6293,6 +6760,18 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
     end.setY(highlighterLock_->centerY);
   creationConstraintActive_ = false;
   creationCenteredActive_ = false;
+  shapeHoldTimer_.stop();
+  if (tool_ == Tool::Freehand && snappedShape_) {
+    Annotation annotation = *std::exchange(snappedShape_, std::nullopt);
+    selectedAnnotation_ = -1;
+    setStatus(QStringLiteral("%1 added · V for select mode").arg(snappedName_));
+    commitAnnotate(std::move(annotation));
+    freehandPoints_.clear();
+    dragging_ = false;
+    updatePointerCursor();
+    update();
+    return;
+  }
   if (tool_ == Tool::Freehand || tool_ == Tool::Highlighter) {
     if (tool_ == Tool::Freehand) {
       if (freehandPoints_.isEmpty())
@@ -6348,6 +6827,7 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
       commitAnnotate(std::move(annotation));
     }
     freehandPoints_.clear();
+    dropSnappedShape();
     highlighterLock_.reset();
     dragging_ = false;
     updatePointerCursor();

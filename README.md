@@ -17,6 +17,11 @@ preview keeps it on screen.
 
 ## Features
 
+- Pen mode (this fork, see [docs/pen.md](docs/pen.md)): the pen's side
+  button starts a capture, a region dragged with the pen opens straight into
+  the editor on the pen tool, fingers only pan, pinch-zoom and two-finger-tap
+  undo, and a stroke held still at its end straightens into a line, circle,
+  ellipse, rectangle or clean polygon.
 - Smart selection by default: drag a freeform region, click a window to crop
   it, or click open monitor space for the full monitor. Explicit region,
   window, fullscreen, and scrolling-region modes remain available.

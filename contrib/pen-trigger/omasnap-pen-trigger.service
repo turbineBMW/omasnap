@@ -1,0 +1,13 @@
+[Unit]
+Description=Pen side button starts an Omasnap screenshot
+Documentation=file://%h/Projects/omasnap/docs/pen.md
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/omasnap-pen-trigger
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

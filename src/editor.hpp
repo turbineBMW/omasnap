@@ -6,6 +6,7 @@
 #include "cut.hpp"
 #include "overlay-chrome.hpp"
 #include "palette-config.hpp"
+#include "palm-guard.hpp"
 #include "recent-snaps.hpp"
 #include "stroke-smoothing.hpp"
 
@@ -150,6 +151,7 @@ public:
   void setSuppressSnapshots(bool suppress) { suppressSnapshots_ = suppress; }
 
 protected:
+  bool event(QEvent *event) override;
   bool eventFilter(QObject *watched, QEvent *event) override;
   void closeEvent(QCloseEvent *event) override;
   void keyPressEvent(QKeyEvent *event) override;
@@ -379,6 +381,12 @@ public:
   }
   /// Current status line. Test accessor.
   [[nodiscard]] QString statusForTest() const { return status_; }
+  /// Pen mode: see docs/pen.md.
+  [[nodiscard]] bool penModeForTest() const { return penMode_; }
+  void setPenModeForTest(bool on) { penMode_ = on; }
+  void setPenBarrelForTest(bool held) { setPenBarrel(held); }
+  [[nodiscard]] qreal viewZoomForTest() const { return viewZoom_; }
+  void resetViewForTest() { resetView(); }
   /// Text-height I-beam in annotation coordinates, or an empty rect when the
   /// Snap highlighter has no text row near the pointer. Test accessor.
   [[nodiscard]] QRectF highlighterPreviewRectForTest() const;
@@ -588,6 +596,22 @@ private:
   void dismissEditor(bool remember = true);
   [[nodiscard]] OperationLog currentOperationLog() const;
   void cancelEditInteraction();
+  /// Drops a drag a palm started, keeping the armed tool (see PalmGuard).
+  void abortPointerInteraction();
+  void notePrecisePointer();
+  /// Fingers in pen mode: pan, pinch-zoom, two-finger tap undo, three redo.
+  bool handleTouch(class QTouchEvent *event);
+  [[nodiscard]] bool touchOnChrome(const QPointF &position) const;
+  /// The pen held still at the end of a stroke: straighten what it drew.
+  void snapHeldStroke();
+  void dropSnappedShape();
+  /// Pen mode: the side button held selects and moves; let go, it draws.
+  void setPenBarrel(bool held);
+  void restoreBarrelTool();
+  /// The pen's eraser end removes every layer it passes over, as one undo
+  /// step when it lifts.
+  void handleEraser(class QMouseEvent *event);
+  void eraseAlong(const QPointF &from, const QPointF &to);
   /// Scroll capture takes over the surface with `region` drawn.
   void startScrollCapture(const QRect &region);
   /// Tears the scroll panel down; the surface is whole again.
@@ -977,6 +1001,42 @@ private:
   bool textCaretOn_ = true;
   QTimer textCaretTimer_;
   QElapsedTimer nudgeTimer_;
+  PalmGuard palmGuard_;
+  QElapsedTimer palmClock_;
+  /// Pen mode: the capture was selected with a pen, so the editor opens on
+  /// the pen tool and fingers only navigate (see docs/pen.md).
+  bool penMode_ = false;
+  /// The freehand stroke in progress is the pen's (only those straighten).
+  bool strokeFromPen_ = false;
+  /// What a held stroke straightened into; committed instead on release.
+  std::optional<Annotation> snappedShape_;
+  QString snappedName_;
+  /// Pointer (annotation space) and shape end when it straightened, so
+  /// dragging on afterwards stretches the shape from there.
+  QPointF snapPointerOrigin_;
+  QPointF snapEndOrigin_;
+  QTimer shapeHoldTimer_;
+  QPointF shapeHoldAnchor_;
+  /// The side button is down; the tool it stood in for while held.
+  bool penBarrelHeld_ = false;
+  std::optional<Tool> barrelTool_;
+  /// Let go mid-drag: the tool comes back when the drag ends.
+  bool barrelReleasedMidDrag_ = false;
+  bool erasing_ = false;
+  QPointF eraserLast_;
+  /// Layers the eraser has passed over this stroke: hidden until it lifts.
+  QVector<quint64> erasedIds_;
+  struct TouchGesture {
+    bool active = false;   ///< this sequence is ours, not Qt's mouse synthesis
+    bool rejected = false; ///< a palm: swallowed until every finger lifts
+    int fingers = 0;
+    int mostFingers = 0;
+    QPointF centroid;
+    qreal spread = 0.0;
+    qreal travel = 0.0;
+    qint64 startMs = 0;
+  };
+  TouchGesture touch_;
   QTimer nudgePersistTimer_;
   QTimer pointerRepaintTimer_;
   QRegion pendingPointerDamage_;

@@ -27,6 +27,8 @@
 #include "save-as-smoke.hpp"
 #include "stitch.hpp"
 #include "stroke-smoothing-smoke.hpp"
+#include "palm-guard-smoke.hpp"
+#include "shape-snap-smoke.hpp"
 #include "pin-lifecycle-smoke.hpp"
 #include "pin-interaction-smoke.hpp"
 #include "pin-file.hpp"
@@ -13073,6 +13075,14 @@ int main(int argc, char **argv) {
   if (!runStrokeSmoothingSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 128;
+  }
+  if (!runPalmGuardSmoke(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 237;
+  }
+  if (!runShapeSnapSmoke(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 238;
   }
   if (!runSelectOutsideCanvasSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
